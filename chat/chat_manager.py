@@ -19,6 +19,7 @@ import os
 import shutil
 import sys
 import threading
+import zipfile
 
 from acp_client import ACPClient, find_free_port
 
@@ -55,12 +56,57 @@ def _source_pdf(paper_id: str) -> str | None:
     return _latest_pdf(paper_id)
 
 
+def _import_page_zip(archive: str, paper_id: str, md_path: str, img_dir: str) -> tuple[str, str]:
+    """Materialize a zipped page archive into the chat tree (md + images)."""
+    zip_full = os.path.join(ROOT_DIR, archive)
+    md = f"# {paper_id}\n\n_No markdown found for this page._\n"
+    try:
+        with zipfile.ZipFile(zip_full) as z:
+            names = [n for n in z.namelist() if "__MACOSX" not in n]
+            idx = next((n for n in names if n.endswith("index.md")), None)
+            if idx is None:
+                raise FileNotFoundError
+            text = z.read(idx).decode("utf-8", "ignore")
+            if text.startswith("---"):
+                end = text.find("\n---", 3)
+                if end != -1:
+                    text = text[end + 4:].lstrip("\n")
+            rel = f"../images/{paper_id}/"
+            text = text.replace("](images/", f"]({rel}")
+            md = text
+            idx_dir = idx.rsplit("/", 1)[0] + "/" if "/" in idx else ""
+            img_prefix = idx_dir + "images/"
+            for n in names:
+                if not n.startswith(img_prefix):
+                    continue
+                base = n[len(img_prefix):]
+                if not base or base.endswith("/"):
+                    continue
+                bname = os.path.basename(base)
+                if bname in (".DS_Store",) or bname.startswith("._"):
+                    continue
+                target = os.path.join(img_dir, base)
+                if "/" in base:
+                    os.makedirs(os.path.dirname(target), exist_ok=True)
+                with z.open(n) as src, open(target, "wb") as dst:
+                    shutil.copyfileobj(src, dst)
+    except Exception:
+        pass
+    with open(md_path, "w", encoding="utf-8") as f:
+        f.write(md)
+    return md_path, img_dir
+
+
 def _import_page(paper_id: str, doc: dict, md_path: str, img_dir: str) -> tuple[str, str]:
     """Copy a MarkDownload-style page export into the chat tree.
 
-    The source markdown lives at misc/<dir>/index.md with images in
-    misc/<dir>/images/. We strip the YAML frontmatter, rewrite image links from
-    `images/...` to `../images/<id>/...`, and copy the images across."""
+    The source is either a folder (misc/<dir>/index.md with images in
+    misc/<dir>/images/) or a zipped archive (misc/<dir>.zip). We strip the YAML
+    frontmatter, rewrite image links from `images/...` to `../images/<id>/...`,
+    and copy the images across."""
+    archive = doc.get("archive")
+    if archive:
+        return _import_page_zip(archive, paper_id, md_path, img_dir)
     src_md = doc.get("md")
     src_md = os.path.join(ROOT_DIR, src_md) if src_md else ""
     if not src_md or not os.path.exists(src_md):
