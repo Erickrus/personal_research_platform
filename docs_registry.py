@@ -34,6 +34,7 @@ import os
 import re
 import threading
 import time
+import zipfile
 
 ROOT = os.path.dirname(os.path.abspath(__file__))
 DOCS_PATH = os.path.join(ROOT, "docs.json")
@@ -99,15 +100,21 @@ def _page_hash_id(meta, folder_name):
     return hashlib.md5(key.encode("utf-8")).hexdigest()[:10]
 
 
+def _page_stem(e):
+    """Recover the misc/ folder stem from a page entry's md or archive path."""
+    md = e.get("md") or ""
+    archive = e.get("archive") or ""
+    if md:
+        return os.path.basename(os.path.dirname(md))
+    if archive:
+        return os.path.splitext(os.path.basename(archive))[0]
+    return ""
+
+
 # ── metadata extraction ──────────────────────────────────────────────────
 
-def _frontmatter(md_path):
+def _parse_frontmatter(text):
     meta = {}
-    try:
-        with open(md_path, "r", encoding="utf-8", errors="ignore") as f:
-            text = f.read()
-    except Exception:
-        return meta
     if not text.startswith("---"):
         return meta
     end = text.find("\n---", 3)
@@ -118,6 +125,29 @@ def _frontmatter(md_path):
             k, _, v = line.partition(":")
             meta[k.strip()] = v.strip()
     return meta
+
+
+def _frontmatter(md_path):
+    try:
+        with open(md_path, "r", encoding="utf-8", errors="ignore") as f:
+            text = f.read()
+    except Exception:
+        return {}
+    return _parse_frontmatter(text)
+
+
+def _zip_index_meta(zip_path):
+    """Read a MarkDownload zip's index.md frontmatter without extracting."""
+    try:
+        with zipfile.ZipFile(zip_path) as z:
+            for name in z.namelist():
+                if "__MACOSX" in name:
+                    continue
+                if name.endswith("index.md"):
+                    return _parse_frontmatter(z.read(name).decode("utf-8", "ignore"))
+    except Exception:
+        pass
+    return {}
 
 
 def _pdf_title(path):
@@ -228,18 +258,32 @@ def scan():
                     changed = True
             elif kind == "page":
                 md = e.get("md")
-                if md and not os.path.exists(os.path.join(ROOT, md)):
-                    del docs[doc_id]
-                    changed = True
+                archive = e.get("archive")
+                md_ok = bool(md) and os.path.exists(os.path.join(ROOT, md))
+                arc_ok = bool(archive) and os.path.exists(os.path.join(ROOT, archive))
+                if md_ok or arc_ok:
+                    continue
+                stem = _page_stem(e)
+                if stem:
+                    if (not md_ok) and os.path.exists(os.path.join(MISC_DIR, stem + ".zip")):
+                        continue
+                    if (not arc_ok) and os.path.isdir(os.path.join(MISC_DIR, stem)):
+                        continue
+                del docs[doc_id]
+                changed = True
 
         # reverse lookups: existing filesystem identity -> id
         pdf_by_src = {}
         page_by_md = {}
+        page_by_archive = {}
         for doc_id, e in docs.items():
             if e.get("kind") == "pdf" and e.get("source"):
                 pdf_by_src[e["source"]] = doc_id
-            if e.get("kind") == "page" and e.get("md"):
-                page_by_md[e["md"]] = doc_id
+            if e.get("kind") == "page":
+                if e.get("md"):
+                    page_by_md[e["md"]] = doc_id
+                if e.get("archive"):
+                    page_by_archive[e["archive"]] = doc_id
 
         def _entry(doc_id, kind):
             nonlocal changed
@@ -265,7 +309,7 @@ def scan():
                 tgt = docs[new_id]
                 tgt.setdefault("visits", [])
                 tgt["visits"] = sorted(set(tgt.get("visits", [])) | set(src.get("visits", [])))
-                for k in ("title", "added", "source", "md", "images", "abstract", "exported"):
+                for k in ("title", "added", "source", "md", "images", "archive", "abstract", "exported"):
                     if k in src and k not in tgt:
                         tgt[k] = src[k]
             else:
@@ -289,7 +333,7 @@ def scan():
             if os.path.exists(abs_file):
                 e["abstract"] = os.path.relpath(abs_file, ROOT)
 
-        # misc: flat PDFs and page folders
+        # misc: flat PDFs, page folders, and zipped page archives
         for path in sorted(glob.glob(os.path.join(MISC_DIR, "*"))):
             if os.path.isdir(path):
                 idx = os.path.join(path, "index.md")
@@ -300,9 +344,25 @@ def scan():
                 doc_id = _rekey(page_by_md.get(md_rel), _page_hash_id(meta, os.path.basename(path)))
                 e = _entry(doc_id, "page")
                 e["md"] = md_rel
+                e.pop("archive", None)
                 img = os.path.join(path, "images")
                 if os.path.isdir(img):
                     e["images"] = os.path.relpath(img, ROOT)
+                e["source"] = meta.get("source", "")
+                e.setdefault("title", meta.get("title") or doc_id)
+                if meta.get("exported"):
+                    e.setdefault("exported", meta["exported"])
+            elif path.lower().endswith(".zip"):
+                stem = os.path.splitext(os.path.basename(path))[0]
+                if os.path.isdir(os.path.join(MISC_DIR, stem)):
+                    continue  # folder form present; it wins
+                rel = os.path.relpath(path, ROOT)
+                meta = _zip_index_meta(path)
+                doc_id = _rekey(page_by_archive.get(rel), _page_hash_id(meta, stem))
+                e = _entry(doc_id, "page")
+                e["archive"] = rel
+                e.pop("md", None)
+                e.pop("images", None)
                 e["source"] = meta.get("source", "")
                 e.setdefault("title", meta.get("title") or doc_id)
                 if meta.get("exported"):
